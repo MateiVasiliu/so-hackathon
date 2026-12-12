@@ -1,0 +1,618 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>eBPF observer · live monitor</title>
+<style>
+  :root {
+    --bg: #05090a;
+    --panel: #0b1214;
+    --line: #16302a;
+    --grid: #0f2420;
+    --grid-strong: #17392f;
+    --text: #cfe9e1;
+    --muted: #6f8f86;
+    --green: #39ff88;
+    --cyan: #3ad7ff;
+    --amber: #ffc93a;
+    --pink: #ff5fd2;
+    --red: #ff4d5e;
+    --mono: ui-monospace, "JetBrains Mono", "DejaVu Sans Mono", Menlo, monospace;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font: 14px/1.4 system-ui, -apple-system, "Segoe UI", Ubuntu, sans-serif;
+  }
+  main { max-width: 1280px; margin: 0 auto; padding: 18px 20px 40px; }
+
+  /* ---------- header ---------- */
+  header { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; margin-bottom: 14px; }
+  h1 { font-size: 18px; margin: 0; letter-spacing: .02em; }
+  h1 span { color: var(--muted); font-weight: 400; }
+  .meta { color: var(--muted); font-family: var(--mono); font-size: 13px; }
+  .status {
+    margin-left: auto; display: flex; align-items: center; gap: 8px;
+    font-family: var(--mono); font-size: 12px; letter-spacing: .12em;
+    padding: 5px 12px; border: 1px solid var(--line); border-radius: 999px;
+  }
+  .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--muted); }
+  .status.live .dot { background: var(--green); box-shadow: 0 0 8px var(--green); animation: blink 1s infinite; }
+  .status.live { color: var(--green); }
+  .status.ended { color: var(--amber); }
+  .status.ended .dot { background: var(--amber); }
+  .status.error { color: var(--red); }
+  .status.error .dot { background: var(--red); }
+  @keyframes blink { 50% { opacity: .25; } }
+
+  /* ---------- monitor ---------- */
+  .monitor {
+    display: grid; grid-template-columns: 1fr 260px; gap: 0;
+    background: #000; border: 1px solid var(--line); border-radius: 10px; overflow: hidden;
+  }
+  .screen { position: relative; height: 300px; }
+  canvas#ecg { width: 100%; height: 100%; display: block; }
+  .screen .tag {
+    position: absolute; left: 12px; top: 10px; font-family: var(--mono);
+    font-size: 12px; letter-spacing: .1em;
+  }
+  .readouts { border-left: 1px solid var(--line); display: flex; flex-direction: column; }
+  .readout {
+    flex: 1; padding: 10px 16px; border-bottom: 1px solid var(--line);
+    cursor: pointer; transition: background .15s; position: relative;
+  }
+  .readout:last-child { border-bottom: 0; }
+  .readout:hover { background: #07100e; }
+  .readout.active { background: #08130f; }
+  .readout.active::before {
+    content: ""; position: absolute; left: 0; top: 0; bottom: 0; width: 3px; background: var(--c);
+  }
+  .readout .name { font-size: 11px; letter-spacing: .12em; text-transform: uppercase; color: var(--c); opacity: .85; }
+  .readout .val { font-family: var(--mono); font-size: 26px; color: var(--c); line-height: 1.1; display: inline-block; }
+  .readout.active .val { font-size: 34px; text-shadow: 0 0 12px var(--c); }
+  .readout .unit { font-family: var(--mono); font-size: 12px; color: var(--muted); margin-left: 4px; }
+  .beat { animation: beat .35s ease-out; }
+  @keyframes beat { 0% { transform: scale(1.12); } 100% { transform: scale(1); } }
+
+  /* ---------- panels ---------- */
+  .grid { display: grid; grid-template-columns: repeat(12, 1fr); gap: 14px; margin-top: 14px; }
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; }
+  .panel h2 {
+    font-size: 11px; font-weight: 600; letter-spacing: .14em; text-transform: uppercase;
+    color: var(--muted); margin: 0 0 10px;
+  }
+  .span-3 { grid-column: span 3; } .span-4 { grid-column: span 4; }
+  .span-5 { grid-column: span 5; } .span-6 { grid-column: span 6; }
+  .span-7 { grid-column: span 7; } .span-12 { grid-column: span 12; }
+  @media (max-width: 900px) {
+    .monitor { grid-template-columns: 1fr; }
+    .readouts { border-left: 0; border-top: 1px solid var(--line); flex-direction: row; flex-wrap: wrap; }
+    .readout { min-width: 50%; }
+    [class*="span-"] { grid-column: span 12; }
+  }
+
+  .kv { display: grid; grid-template-columns: 1fr auto; gap: 6px 12px; font-size: 13px; }
+  .kv dt { color: var(--muted); }
+  .kv dd { margin: 0; font-family: var(--mono); text-align: right; }
+  .warn { color: var(--amber); }
+
+  .lat { display: flex; gap: 10px; }
+  .lat div { flex: 1; text-align: center; padding: 8px 4px; border: 1px solid var(--line); border-radius: 8px; }
+  .lat b { display: block; font-family: var(--mono); font-size: 20px; font-weight: 500; }
+  .lat small { color: var(--muted); font-size: 11px; letter-spacing: .1em; }
+
+  .bars { display: grid; grid-template-columns: 76px 1fr 64px; gap: 6px 10px; align-items: center; font-size: 12px; }
+  .bars .lbl { color: var(--muted); font-family: var(--mono); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .bars .num { font-family: var(--mono); text-align: right; }
+  .track { height: 12px; background: #0a1a16; border-radius: 3px; overflow: hidden; }
+  .fill { height: 100%; background: var(--green); border-radius: 3px; transition: width .4s ease; }
+
+  .split { display: flex; height: 16px; border-radius: 4px; overflow: hidden; background: #0a1a16; margin: 6px 0 10px; }
+  .split div { transition: width .4s ease; }
+  .legend { display: flex; justify-content: space-between; font-size: 12px; font-family: var(--mono); }
+  .legend i { display: inline-block; width: 9px; height: 9px; border-radius: 2px; margin-right: 6px; vertical-align: -1px; }
+
+  /* ---------- results table ---------- */
+  .toolbar { display: flex; gap: 8px; align-items: center; margin-bottom: 10px; flex-wrap: wrap; }
+  .toolbar h2 { margin: 0 auto 0 0; }
+  button {
+    background: #0f1f1b; color: var(--text); border: 1px solid var(--line);
+    padding: 6px 12px; border-radius: 6px; font: inherit; font-size: 12px; cursor: pointer;
+  }
+  button:hover { border-color: var(--green); }
+  .table-wrap { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  th, td { padding: 7px 10px; border-bottom: 1px solid var(--line); text-align: right; white-space: nowrap; }
+  th { color: var(--muted); font-weight: 600; font-size: 11px; letter-spacing: .06em; cursor: pointer; user-select: none; }
+  th:hover { color: var(--text); }
+  th.text, td.text { text-align: left; }
+  td { font-family: var(--mono); }
+  td.text { font-family: inherit; }
+  tbody tr:hover { background: #0a1613; }
+  .empty { color: var(--muted); padding: 18px 0; text-align: center; }
+  .note { color: var(--muted); font-size: 12px; margin-top: 8px; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>eBPF observer <span>· live monitor</span></h1>
+    <div class="meta" id="meta">PID – · –</div>
+    <div class="status" id="status"><span class="dot"></span><span id="status-text">CONNECTING</span></div>
+  </header>
+
+  <!-- ECG-style monitor: the trace on the left, the parameter readouts on the right -->
+  <section class="monitor">
+    <div class="screen">
+      <canvas id="ecg"></canvas>
+      <div class="tag" id="tag"></div>
+    </div>
+    <div class="readouts" id="readouts"></div>
+  </section>
+
+  <section class="grid">
+    <div class="panel span-4">
+      <h2>Syscall latency (last interval)</h2>
+      <div class="lat">
+        <div><small>P50</small><b id="p50">–</b></div>
+        <div><small>P99</small><b id="p99">–</b></div>
+        <div><small>MAX</small><b id="pmax">–</b></div>
+      </div>
+      <p class="note">Upper bound of the log2 bucket, so accurate to a factor of 2.</p>
+    </div>
+
+    <div class="panel span-5">
+      <h2>Duration histogram (last interval)</h2>
+      <div class="bars" id="hist"></div>
+    </div>
+
+    <div class="panel span-3">
+      <h2>Health</h2>
+      <dl class="kv">
+        <dt>Errors</dt><dd id="errors">–</dd>
+        <dt>Unmatched exits</dt><dd id="unmatched">–</dd>
+        <dt>Start failures</dt><dd id="startfail">–</dd>
+        <dt>CPU time (total)</dt><dd id="cputotal">–</dd>
+      </dl>
+    </div>
+
+    <div class="panel span-5">
+      <h2>Context switches (last interval)</h2>
+      <div class="split"><div id="vol-bar" style="background:var(--cyan);width:0"></div><div id="invol-bar" style="background:var(--pink);width:0"></div></div>
+      <div class="legend">
+        <span><i style="background:var(--cyan)"></i>voluntary <b id="vol">–</b></span>
+        <span><i style="background:var(--pink)"></i>involuntary <b id="invol">–</b></span>
+      </div>
+      <p class="note">Voluntary: the thread blocked (I/O, lock, sleep). Involuntary: it was preempted while it still had work to do.</p>
+    </div>
+
+    <div class="panel span-7">
+      <h2>Session (all samples received)</h2>
+      <dl class="kv" id="session"></dl>
+    </div>
+
+    <!-- shown only if the samples carry a per-syscall breakdown object -->
+    <div class="panel span-12" id="breakdown-panel" hidden>
+      <h2 id="breakdown-title">Per-syscall breakdown (last interval)</h2>
+      <div class="bars" id="breakdown"></div>
+    </div>
+
+    <div class="panel span-12">
+      <div class="toolbar">
+        <h2>All runs · results/*.json</h2>
+        <button id="refresh">Refresh</button>
+        <button id="copy-md">Copy as Markdown</button>
+      </div>
+      <div class="table-wrap"><table id="results"></table></div>
+      <p class="note" id="results-note"></p>
+    </div>
+  </section>
+</main>
+
+<script>
+"use strict";
+
+/* ===================== configuration ===================== */
+
+// The four parameters shown on the monitor. `key` is the JSON field from the observer.
+const METRICS = [
+  { id: "syscalls", label: "Syscalls",     unit: "/s", key: "syscall_count",        color: "#39ff88", percent: false },
+  { id: "cpu",      label: "CPU",          unit: "%",  key: "cpu_percent",          color: "#3ad7ff", percent: true  },
+  { id: "systime",  label: "Syscall time", unit: "%",  key: "syscall_time_percent", color: "#ffc93a", percent: true  },
+  { id: "switches", label: "Ctx switches", unit: "/s", key: "context_switches",     color: "#ff5fd2", percent: false },
+];
+const HIST_LABELS = ["< 10 µs", "< 100 µs", "< 1 ms", "< 10 ms", "≥ 10 ms"];
+const PX_PER_SEC = 110;  // how fast the trace scrolls
+const LEAD = 0.45;       // a beat is drawn slightly in the future so it enters from the right edge
+const POLL_MS = 500;
+
+/* ===================== state ===================== */
+
+let selected = METRICS[0];
+let lastSeq = 0;           // id of the newest sample we have, sent back to the server
+let samples = [];          // every sample received in this session
+let beats = [];            // {t, sample}: one heartbeat per sample, t in seconds
+let done = false;
+let lastArrival = 0;
+let connected = true;
+
+/* ===================== helpers ===================== */
+
+const $ = (id) => document.getElementById(id);
+const num = (v) => (typeof v === "number" && isFinite(v) ? v : null);
+const nowSec = () => performance.now() / 1000;
+
+function fmt(v, digits = 0) {
+  v = num(v);
+  if (v === null) return "–";
+  return v.toLocaleString("en-US", { maximumFractionDigits: digits, minimumFractionDigits: digits });
+}
+
+function fmtUs(us) {
+  us = num(us);
+  if (us === null || us === 0) return "–";
+  if (us < 1000) return fmt(us, us < 10 ? 1 : 0) + " µs";
+  if (us < 1e6) return fmt(us / 1000, us < 1e4 ? 1 : 0) + " ms";
+  return fmt(us / 1e6, 2) + " s";
+}
+
+/* ===================== readouts (right side of the monitor) ===================== */
+
+function buildReadouts() {
+  const box = $("readouts");
+  box.innerHTML = "";
+  for (const m of METRICS) {
+    const el = document.createElement("div");
+    el.className = "readout" + (m === selected ? " active" : "");
+    el.style.setProperty("--c", m.color);
+    el.innerHTML = `<div class="name">${m.label}</div><span class="val" id="val-${m.id}">–</span><span class="unit">${m.unit}</span>`;
+    el.title = "Show " + m.label + " on the monitor";
+    el.onclick = () => { selected = m; buildReadouts(); updateReadouts(true); };
+    box.appendChild(el);
+  }
+  $("tag").textContent = selected.label.toUpperCase() + " " + selected.unit;
+  $("tag").style.color = selected.color;
+}
+
+function updateReadouts(pulse) {
+  const s = samples[samples.length - 1];
+  for (const m of METRICS) {
+    const el = $("val-" + m.id);
+    el.textContent = s ? fmt(s[m.key], m.percent ? 1 : 0) : "–";
+    if (pulse && m === selected) {
+      el.classList.remove("beat");
+      void el.offsetWidth;        // restart the CSS animation
+      el.classList.add("beat");
+    }
+  }
+}
+
+/* ===================== ECG trace ===================== */
+
+const canvas = $("ecg");
+const ctx = canvas.getContext("2d");
+
+function resizeCanvas() {
+  const r = canvas.getBoundingClientRect();
+  const dpr = window.devicePixelRatio || 1;
+  canvas.width = Math.round(r.width * dpr);
+  canvas.height = Math.round(r.height * dpr);
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+}
+window.addEventListener("resize", resizeCanvas);
+
+// Gaussian bump, used to build the P-QRS-T shape of one heartbeat.
+const bump = (x, mu, sigma) => Math.exp(-((x - mu) ** 2) / (2 * sigma * sigma));
+
+// Shape of one heartbeat, dt = seconds from the R peak. Peak value is ~1.
+function heartbeat(dt) {
+  return 0.12 * bump(dt, -0.22, 0.035)   // P wave
+       - 0.15 * bump(dt, -0.045, 0.012)  // Q
+       + 1.00 * bump(dt, 0, 0.014)       // R spike
+       - 0.25 * bump(dt, 0.04, 0.014)    // S
+       + 0.28 * bump(dt, 0.25, 0.05);    // T wave
+}
+
+// Height of a beat for the selected metric, 0..1.
+// Percentages use a fixed 0-100 scale (more if several threads push past 100 %);
+// counts are scaled to the largest value of the last minute.
+function scaleFor(m) {
+  const recent = samples.slice(-60).map((s) => num(s[m.key]) || 0);
+  const peak = Math.max(0, ...recent);
+  return m.percent ? Math.max(100, peak) : Math.max(1, peak * 1.15);
+}
+
+function drawGrid(w, h) {
+  ctx.lineWidth = 1;
+  for (let x = 0; x < w; x += PX_PER_SEC / 5) {
+    const strong = Math.round(x / (PX_PER_SEC / 5)) % 5 === 0;
+    ctx.strokeStyle = strong ? "#17392f" : "#0c1d19";
+    ctx.beginPath(); ctx.moveTo(x + 0.5, 0); ctx.lineTo(x + 0.5, h); ctx.stroke();
+  }
+  for (let y = h; y > 0; y -= PX_PER_SEC / 5) {
+    const strong = Math.round((h - y) / (PX_PER_SEC / 5)) % 5 === 0;
+    ctx.strokeStyle = strong ? "#17392f" : "#0c1d19";
+    ctx.beginPath(); ctx.moveTo(0, y + 0.5); ctx.lineTo(w, y + 0.5); ctx.stroke();
+  }
+}
+
+function render() {
+  const w = canvas.clientWidth, h = canvas.clientHeight;
+  const now = nowSec();
+  const base = h * 0.66;          // the flat line
+  const height = h * 0.52;        // pixels for a full-scale beat
+  const scale = scaleFor(selected);
+  const live = !done && connected && now - lastArrival < 3;
+  const color = live || samples.length === 0 ? selected.color : "#5b6d68";
+
+  ctx.clearRect(0, 0, w, h);
+  drawGrid(w, h);
+
+  // Forget beats that have scrolled off the left edge.
+  const oldest = now - w / PX_PER_SEC - 1;
+  beats = beats.filter((b) => b.t > oldest);
+
+  // The trace fades in from the left, like phosphor on a real monitor.
+  const grad = ctx.createLinearGradient(0, 0, w, 0);
+  grad.addColorStop(0, "rgba(0,0,0,0)");
+  grad.addColorStop(0.15, color + "55");
+  grad.addColorStop(1, color);
+  ctx.strokeStyle = grad;
+  ctx.lineWidth = 2;
+  ctx.shadowColor = color;
+  ctx.shadowBlur = 8;
+  ctx.beginPath();
+
+  let y = base;
+  for (let x = 0; x <= w; x += 2) {
+    const t = now - (w - x) / PX_PER_SEC;    // the moment in time drawn at this column
+    let v = 0;
+    for (const b of beats) {
+      const dt = t - b.t;
+      if (dt > -0.4 && dt < 0.5) {
+        const amp = Math.min(1.25, (num(b.sample[selected.key]) || 0) / scale);
+        v += heartbeat(dt) * amp;
+      }
+    }
+    if (live) v += 0.008 * Math.sin(t * 41) + 0.006 * Math.sin(t * 13.7);  // tiny noise, looks alive
+    v = Math.max(-0.35, Math.min(1.25, v));  // keep overlapping beats on screen
+    y = base - v * height;
+    if (x === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+  }
+  ctx.stroke();
+
+  // Bright "pen" at the leading edge.
+  ctx.shadowBlur = 16;
+  ctx.fillStyle = color;
+  ctx.beginPath(); ctx.arc(w - 2, y, 3.2, 0, Math.PI * 2); ctx.fill();
+  ctx.shadowBlur = 0;
+
+  requestAnimationFrame(render);
+}
+
+/* ===================== panels ===================== */
+
+function setBars(box, rows, color) {
+  const max = Math.max(1, ...rows.map((r) => r.value));
+  box.innerHTML = rows.map((r) => `
+    <span class="lbl" title="${r.label}">${r.label}</span>
+    <div class="track"><div class="fill" style="width:${(100 * r.value / max).toFixed(1)}%;background:${color}"></div></div>
+    <span class="num">${fmt(r.value)}</span>`).join("");
+}
+
+// The colleague's per-syscall breakdown: accept either {"read": 12, ...}
+// or [{"name": "read", "count": 12}, ...] under any field name.
+function findBreakdown(s) {
+  for (const [key, val] of Object.entries(s)) {
+    if (val && typeof val === "object" && !Array.isArray(val)) {
+      const entries = Object.entries(val).filter(([, v]) => typeof v === "number");
+      if (entries.length) return { key, rows: entries.map(([label, value]) => ({ label, value })) };
+      const nested = Object.entries(val).filter(([, v]) => v && typeof v.count === "number");
+      if (nested.length) return { key, rows: nested.map(([label, v]) => ({ label, value: v.count })) };
+    }
+    if (Array.isArray(val) && val.length && typeof val[0] === "object" && val[0] !== null) {
+      const name = ["name", "syscall"].find((k) => k in val[0]);
+      const count = ["count", "calls"].find((k) => k in val[0]);
+      if (name && count) return { key, rows: val.map((e) => ({ label: String(e[name]), value: num(e[count]) || 0 })) };
+    }
+  }
+  return null;
+}
+
+function updatePanels() {
+  const s = samples[samples.length - 1];
+  if (!s) return;
+
+  $("meta").textContent = `PID ${s.pid ?? "–"} · ${sourceText}`;
+
+  $("p50").textContent = fmtUs(s.p50_us);
+  $("p99").textContent = fmtUs(s.p99_us);
+  $("pmax").textContent = fmtUs(s.max_us);
+
+  const hist = Array.isArray(s.syscall_duration_histogram) ? s.syscall_duration_histogram : [];
+  setBars($("hist"), HIST_LABELS.map((label, i) => ({ label, value: num(hist[i]) || 0 })), "var(--green)");
+
+  $("errors").textContent = fmt(s.syscall_errors);
+  $("unmatched").textContent = fmt(s.unmatched_exits);
+  $("startfail").textContent = fmt(s.start_failures);
+  $("startfail").className = s.start_failures > 0 ? "warn" : "";
+  $("cputotal").textContent = num(s.cpu_time_ms) === null ? "–" : fmt(s.cpu_time_ms) + " ms";
+
+  const vol = num(s.voluntary_switches) || 0, invol = num(s.involuntary_switches) || 0;
+  const tot = vol + invol;
+  $("vol-bar").style.width = tot ? (100 * vol / tot) + "%" : "0";
+  $("invol-bar").style.width = tot ? (100 * invol / tot) + "%" : "0";
+  $("vol").textContent = fmt(vol);
+  $("invol").textContent = fmt(invol);
+
+  const bd = findBreakdown(s);
+  $("breakdown-panel").hidden = !bd;
+  if (bd) {
+    bd.rows.sort((a, b) => b.value - a.value);
+    $("breakdown-title").textContent = `Per-syscall breakdown · "${bd.key}" (last interval, top 10)`;
+    setBars($("breakdown"), bd.rows.slice(0, 10), "var(--cyan)");
+  }
+
+  // Session summary over everything received so far.
+  const avg = (k) => { const v = samples.map((x) => num(x[k])).filter((x) => x !== null); return v.length ? v.reduce((a, b) => a + b, 0) / v.length : null; };
+  const max = (k) => { const v = samples.map((x) => num(x[k])).filter((x) => x !== null); return v.length ? Math.max(...v) : null; };
+  const sum = (k) => samples.reduce((a, x) => a + (num(x[k]) || 0), 0);
+  $("session").innerHTML = `
+    <dt>Samples</dt><dd>${fmt(samples.length)}</dd>
+    <dt>Total syscalls</dt><dd>${fmt(sum("syscall_count"))}</dd>
+    <dt>Syscalls/s · avg / peak</dt><dd>${fmt(avg("syscall_count"))} / ${fmt(max("syscall_count"))}</dd>
+    <dt>CPU % · avg / peak</dt><dd>${fmt(avg("cpu_percent"), 1)} / ${fmt(max("cpu_percent"), 1)}</dd>
+    <dt>Syscall time % · avg / peak</dt><dd>${fmt(avg("syscall_time_percent"), 1)} / ${fmt(max("syscall_time_percent"), 1)}</dd>
+    <dt>Worst p99 / max</dt><dd>${fmtUs(max("p99_us"))} / ${fmtUs(max("max_us"))}</dd>`;
+}
+
+/* ===================== live polling ===================== */
+
+let sourceText = "–";
+
+function setStatus(kind, text) {
+  $("status").className = "status " + kind;
+  $("status-text").textContent = text;
+}
+
+async function poll() {
+  try {
+    const r = await fetch("/api/live?since=" + lastSeq, { cache: "no-store" });
+    const data = await r.json();
+    connected = true;
+    done = data.done;
+    sourceText = data.source;
+    if (data.samples.length) {
+      const now = nowSec();
+      const n = data.samples.length;
+      const backlog = n > 3;   // e.g. the page was opened after the run had started
+      data.samples.forEach((s, i) => {
+        // A backlog is drawn as history, one beat per second ending at the right edge.
+        // A normal update (1-2 samples) enters from the right; if a few arrive
+        // together they are spread out so each beat stays visible.
+        const t = backlog ? now + LEAD - (n - 1 - i) : now + LEAD + i / n;
+        beats.push({ t, sample: s });
+        samples.push(s);
+        lastSeq = Math.max(lastSeq, s._seq);
+      });
+      if (samples.length > 600) samples = samples.slice(-600);
+      lastArrival = now;
+      updateReadouts(true);
+      updatePanels();
+    }
+    if (done) setStatus("ended", "ENDED");
+    else if (nowSec() - lastArrival < 3) setStatus("live", "LIVE");
+    else setStatus("", samples.length ? "NO DATA" : "WAITING");
+    if (!samples.length) $("meta").textContent = "PID – · " + sourceText;
+  } catch (e) {
+    connected = false;
+    setStatus("error", "DISCONNECTED");
+  }
+  setTimeout(poll, POLL_MS);
+}
+
+/* ===================== results table ===================== */
+
+const COLUMNS = [
+  { key: "workload", label: "Workload", text: true },
+  { key: "ipc", label: "IPC", text: true },
+  { key: "role", label: "Role", text: true },
+  { key: "samples", label: "Samples", d: 0 },
+  { key: "syscalls_per_s", label: "Syscalls/s", d: 0, bar: "#39ff88" },
+  { key: "errors_per_s", label: "Errors/s", d: 1 },
+  { key: "cpu_percent", label: "CPU %", d: 1, bar: "#3ad7ff" },
+  { key: "syscall_time_percent", label: "Syscall time %", d: 1, bar: "#ffc93a" },
+  { key: "switches_per_s", label: "Switches/s", d: 0, bar: "#ff5fd2" },
+  { key: "voluntary_per_s", label: "Vol/s", d: 0 },
+  { key: "involuntary_per_s", label: "Invol/s", d: 0 },
+  { key: "p50_us", label: "p50 µs (avg)", d: 1 },
+  { key: "p99_us", label: "p99 µs (worst)", d: 1 },
+  { key: "max_us", label: "max µs", d: 1 },
+];
+let rows = [];
+let sortKey = null, sortDir = 1;
+
+function renderTable() {
+  const table = $("results");
+  if (!rows.length) {
+    table.innerHTML = `<tr><td class="empty">No results yet. Run ./run.sh to create results/*.json.</td></tr>`;
+    return;
+  }
+  const sorted = rows.slice();
+  if (sortKey) {
+    sorted.sort((a, b) => {
+      const x = a[sortKey], y = b[sortKey];
+      if (x === y) return 0;
+      if (x === null || x === undefined) return 1;
+      if (y === null || y === undefined) return -1;
+      return (x > y ? 1 : -1) * sortDir;
+    });
+  }
+  const colMax = {};
+  for (const c of COLUMNS) if (c.bar) colMax[c.key] = Math.max(0, ...rows.map((r) => num(r[c.key]) || 0));
+
+  const head = COLUMNS.map((c) => `<th class="${c.text ? "text" : ""}" data-key="${c.key}">${c.label}${sortKey === c.key ? (sortDir > 0 ? " ▲" : " ▼") : ""}</th>`).join("");
+  const body = sorted.map((r) => "<tr>" + COLUMNS.map((c) => {
+    if (c.text) return `<td class="text">${r[c.key] ?? ""}</td>`;
+    let style = "";
+    const v = num(r[c.key]);
+    if (c.bar && v !== null && colMax[c.key] > 0) {
+      const pct = (100 * v / colMax[c.key]).toFixed(1);
+      style = ` style="background:linear-gradient(90deg, ${c.bar}26 ${pct}%, transparent ${pct}%)"`;
+    }
+    return `<td${style}>${fmt(v, c.d)}</td>`;
+  }).join("") + "</tr>").join("");
+  table.innerHTML = `<thead><tr>${head}</tr></thead><tbody>${body}</tbody>`;
+  table.querySelectorAll("th").forEach((th) => th.onclick = () => {
+    const k = th.dataset.key;
+    if (sortKey === k) sortDir = -sortDir; else { sortKey = k; sortDir = COLUMNS.find((c) => c.key === k).text ? 1 : -1; }
+    renderTable();
+  });
+}
+
+async function loadResults() {
+  try {
+    const r = await fetch("/api/results", { cache: "no-store" });
+    const data = await r.json();
+    rows = data.rows;
+    $("results-note").textContent = `${rows.length} file(s) in ${data.dir}. Per-second values are averages over each run; click a column to sort.`;
+  } catch (e) {
+    $("results-note").textContent = "Could not load results.";
+  }
+  renderTable();
+}
+
+function toMarkdown() {
+  const head = "| " + COLUMNS.map((c) => c.label).join(" | ") + " |";
+  const sep = "| " + COLUMNS.map((c) => (c.text ? "---" : "---:")).join(" | ") + " |";
+  const body = rows.map((r) => "| " + COLUMNS.map((c) => (c.text ? (r[c.key] ?? "") : fmt(r[c.key], c.d))).join(" | ") + " |");
+  return [head, sep, ...body].join("\n");
+}
+
+$("refresh").onclick = loadResults;
+$("copy-md").onclick = async () => {
+  const md = toMarkdown();
+  try {
+    await navigator.clipboard.writeText(md);
+  } catch (e) {
+    // Fallback for browsers that block the clipboard API.
+    const ta = document.createElement("textarea");
+    ta.value = md; document.body.appendChild(ta); ta.select();
+    document.execCommand("copy"); ta.remove();
+  }
+  $("copy-md").textContent = "Copied ✓";
+  setTimeout(() => ($("copy-md").textContent = "Copy as Markdown"), 1500);
+};
+
+/* ===================== start ===================== */
+
+buildReadouts();
+resizeCanvas();
+requestAnimationFrame(render);
+poll();
+loadResults();
+setInterval(loadResults, 15000);
+</script>
+</body>
+</html>
