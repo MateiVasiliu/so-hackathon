@@ -27,6 +27,14 @@ struct syscall_stats {
 	__u64 unmatched_exits;
 	/* Entry timestamps that could not be stored. */
 	__u64 start_failures;
+	/* the running time in CPU */
+	__u64 cpu_time_ns;
+	/* voluntary switches calling a blocking function*/
+	__u64 voluntary_switches;
+	/* involuntary switches: thread was preempted while runnable*/
+	__u64 involuntary_switches;
+	/* the sum of the total duration of all syscalls*/
+	__u64 syscall_time_ns;
 };
 
 #endif /* OBSERVER_H */

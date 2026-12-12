@@ -37,7 +37,7 @@ static int parse_pid(const char *str, pid_t *pid)
 }
 
 static void stats_add(struct syscall_stats *dst,
-			  const struct syscall_stats *src)
+		      const struct syscall_stats *src)
 {
 	int b;
 
@@ -47,10 +47,14 @@ static void stats_add(struct syscall_stats *dst,
 	dst->errors += src->errors;
 	dst->unmatched_exits += src->unmatched_exits;
 	dst->start_failures += src->start_failures;
+	dst->cpu_time_ns += src->cpu_time_ns;
+	dst->voluntary_switches += src->voluntary_switches;
+	dst->involuntary_switches += src->involuntary_switches;
+	dst->syscall_time_ns += src->syscall_time_ns;
 }
 
 static void stats_sub(struct syscall_stats *dst,
-			  const struct syscall_stats *src)
+		      const struct syscall_stats *src)
 {
 	/* TODO 5: dst -= src, field by field (see stats_add()). */
 	int b;
@@ -61,10 +65,14 @@ static void stats_sub(struct syscall_stats *dst,
 	dst->errors -= src->errors;
 	dst->unmatched_exits -= src->unmatched_exits;
 	dst->start_failures -= src->start_failures;
+	dst->cpu_time_ns -= src->cpu_time_ns;
+	dst->voluntary_switches -= src->voluntary_switches;
+	dst->involuntary_switches -= src->involuntary_switches;
+	dst->syscall_time_ns -= src->syscall_time_ns;
 }
 
 static int read_totals(const struct bpf_map *map, struct syscall_stats *percpu,
-			   int ncpus, struct syscall_stats *total)
+		       int ncpus, struct syscall_stats *total)
 {
 	__u32 zero = 0;
 
@@ -72,11 +80,13 @@ static int read_totals(const struct bpf_map *map, struct syscall_stats *percpu,
 	 * TODO 6: stats is a PERCPU_ARRAY. Read key 0 into percpu (one entry
 	 * per CPU) with bpf_map__lookup_elem() and sum all entries into total.
 	 */
-	int ret_code = bpf_map__lookup_elem(map, &zero, sizeof(zero), percpu, ncpus * sizeof(struct syscall_stats), 0);
+	int ret_code =
+		bpf_map__lookup_elem(map, &zero, sizeof(zero), percpu,
+				     ncpus * sizeof(struct syscall_stats), 0);
 	if (ret_code < 0) {
 		return ret_code;
 	}
-	
+
 	memset(total, 0, sizeof(*total));
 	for (int i = 0; i < ncpus; i++) {
 		stats_add(total, &percpu[i]);
@@ -131,7 +141,17 @@ static int read_totals_per_type(const struct bpf_map *map, struct syscall_type_s
 	return 0;
 }
 
-static void print_sample(pid_t pid, const struct syscall_stats *s)
+/* Function that returns the current time in nanoseconds */
+static __u64 now_ns(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return ts.tv_sec * 1000000000ULL + ts.tv_nsec;
+}
+
+static void print_sample(pid_t pid, const struct syscall_stats *s,
+			 const struct syscall_stats *total, __u64 wall_ns)
 {
 	unsigned long long calls = 0;
 	int b;
@@ -143,14 +163,30 @@ static void print_sample(pid_t pid, const struct syscall_stats *s)
 	printf(",\"syscall_count\":%llu", calls);
 	printf(",\"syscall_errors\":%llu", (unsigned long long)s->errors);
 	printf(",\"unmatched_exits\":%llu",
-		   (unsigned long long)s->unmatched_exits);
+	       (unsigned long long)s->unmatched_exits);
 	printf(",\"start_failures\":%llu",
-		   (unsigned long long)s->start_failures);
+	       (unsigned long long)s->start_failures);
 	printf(",\"syscall_duration_histogram\":[");
 	for (b = 0; b < SYSCALL_HIST_BUCKETS; b++)
 		printf("%s%llu", b ? "," : "",
-			   (unsigned long long)s->duration_hist[b]);
-	printf("]}\n");
+		       (unsigned long long)s->duration_hist[b]);
+	printf("],\"cpu_time_ms\":%llu",
+	       (unsigned long long)(total->cpu_time_ns / 1000000));
+	/* wall_ns is the real time that passed */
+	printf(",\"cpu_percent\":%.1f",
+	       wall_ns ? s->cpu_time_ns * 100.0 / wall_ns : 0.0);
+	printf(",\"syscall_time_ms\":%llu",
+	       (unsigned long long)(s->syscall_time_ns / 1000000));
+	printf(",\"syscall_time_percent\":%.1f",
+	       wall_ns ? s->syscall_time_ns * 100.0 / wall_ns : 0.0);
+	printf(",\"context_switches\":%llu",
+	       (unsigned long long)(s->voluntary_switches +
+				    s->involuntary_switches));
+	printf(",\"voluntary_switches\":%llu",
+	       (unsigned long long)s->voluntary_switches);
+	printf(",\"involuntary_switches\":%llu",
+	       (unsigned long long)s->involuntary_switches);
+	printf("}\n");
 	fflush(stdout);
 }
 
@@ -177,6 +213,7 @@ int main(int argc, char **argv)
 
 	struct syscall_type_stats *types_prev = NULL, *types_curr = NULL, *types_percpu = NULL;
 
+	__u64 prev_wall, wall;
 	if (argc != 2 || parse_pid(argv[1], &pid)) {
 		fprintf(stderr, "Usage: %s PID\n", argv[0]);
 		return 1;
@@ -233,7 +270,7 @@ int main(int argc, char **argv)
 	signal(SIGINT, on_signal);
 	signal(SIGTERM, on_signal);
 	fprintf(stderr, "Watching PID %d; Ctrl-C to stop.\n", pid);
-
+	prev_wall = now_ns();
 	while (!stopping) {
 		sleep(SAMPLE_INTERVAL_SEC);
 		if (stopping)
@@ -248,7 +285,6 @@ int main(int argc, char **argv)
 		delta = cur;
 		stats_sub(&delta, &prev);
 		prev = cur;
-		print_sample(pid, &delta);
 
 		err = read_totals_per_type(skel->maps.stats_per_syscall, types_percpu, ncpus, types_curr);
 		if (err) {
@@ -257,6 +293,10 @@ int main(int argc, char **argv)
 			goto out;
 		}
 
+		wall = now_ns();
+		print_sample(pid, &delta, &cur, wall - prev_wall);
+		prev_wall = wall;
+		
 		print_syscall_breakdown(types_curr, types_prev, pid);
 
 		memcpy(types_prev, types_curr, MAX_SYSCALL_ENTRIES * sizeof(struct syscall_type_stats));
