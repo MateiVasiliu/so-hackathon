@@ -198,7 +198,7 @@ The duration includes blocking, so a few `cpu-intensive` calls are also long.
 
 * `cpu_time_ms`, `cpu_percent`, voluntary / involuntary context
   switches.
-* Used `sched_switch`: on-CPU time per thread between switch-in and
+* Used `sched_switch` - on-CPU time per thread between switch-in and
   switch-out; a preempted thread counts as involuntary.
 *  Waiting for (voluntary switches) and computing (`cpu-intensive`
   90-99 % CPU) versus waiting for I/O (`io-intensive` 18-26 %).
