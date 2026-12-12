@@ -50,6 +50,7 @@ static void stats_add(struct syscall_stats *dst,
 	dst->cpu_time_ns += src->cpu_time_ns;
 	dst->voluntary_switches += src->voluntary_switches;
 	dst->involuntary_switches += src->involuntary_switches;
+	dst->syscall_time_ns += src->syscall_time_ns;
 }
 
 static void stats_sub(struct syscall_stats *dst,
@@ -67,6 +68,7 @@ static void stats_sub(struct syscall_stats *dst,
 	dst->cpu_time_ns -= src->cpu_time_ns;
 	dst->voluntary_switches -= src->voluntary_switches;
 	dst->involuntary_switches -= src->involuntary_switches;
+	dst->syscall_time_ns -= src->syscall_time_ns;
 }
 
 static int read_totals(const struct bpf_map *map, struct syscall_stats *percpu,
@@ -127,6 +129,10 @@ static void print_sample(pid_t pid, const struct syscall_stats *s,
 	/* wall_ns is the real time that passed */
 	printf(",\"cpu_percent\":%.1f",
 	       wall_ns ? s->cpu_time_ns * 100.0 / wall_ns : 0.0);
+	printf(",\"syscall_time_ms\":%llu",
+	       (unsigned long long)(s->syscall_time_ns / 1000000));
+	printf(",\"syscall_time_percent\":%.1f",
+	       wall_ns ? s->syscall_time_ns * 100.0 / wall_ns : 0.0);
 	printf(",\"context_switches\":%llu",
 	       (unsigned long long)(s->voluntary_switches +
 				    s->involuntary_switches));

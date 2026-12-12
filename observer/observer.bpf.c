@@ -113,7 +113,7 @@ int on_sys_exit(struct trace_event_raw_sys_exit *ctx)
 
 		__u32 idx = duration_bucket(duration);
 		st->duration_hist[idx]++;
-
+		st->syscall_time_ns += duration;
 		if (ctx->ret < 0) {
 			st->errors++;
 		}

@@ -20,6 +20,8 @@ struct syscall_stats {
 	__u64 voluntary_switches;
 	/* involuntary switches: thread was preempted while runnable*/
 	__u64 involuntary_switches;
+	/* the sum of the total duration of all syscalls*/
+	__u64 syscall_time_ns;
 };
 
 #endif /* OBSERVER_H */
