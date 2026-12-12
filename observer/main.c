@@ -14,13 +14,13 @@
 #include "syscall_names.h"
 
 #define SAMPLE_INTERVAL_SEC 1
-#define ARRAY_SIZE(a) (sizeof(a)/sizeof((a)[0]))
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 
 static const char *syscall_name(int nr)
 {
-        if (nr < 0 || (size_t)nr >= ARRAY_SIZE(syscall_names))
-                return NULL;
-        return syscall_names[nr];
+	if (nr < 0 || (size_t)nr >= ARRAY_SIZE(syscall_names))
+		return NULL;
+	return syscall_names[nr];
 }
 
 static volatile sig_atomic_t stopping;
@@ -255,11 +255,11 @@ static void print_syscall_breakdown(const struct syscall_type_stats *types_curr,
 
 			const char *name = syscall_name(i);
 			if (name)
-                printf("\"%s\":{", name);
-            else
-                printf("\"%d\":{", i);
-			
-				printf("\"count\":%llu",
+				printf("\"%s\":{", name);
+			else
+				printf("\"%d\":{", i);
+
+			printf("\"count\":%llu",
 			       (unsigned long long)copy.no_of_calls);
 			printf(",\"errors\":%llu",
 			       (unsigned long long)copy.errors);
@@ -292,10 +292,21 @@ int main(int argc, char **argv)
 				  *types_percpu = NULL;
 
 	__u64 prev_wall, wall;
-	if (argc != 2 || parse_pid(argv[1], &pid)) {
-		fprintf(stderr, "Usage: %s PID\n", argv[0]);
-		return 1;
+	unsigned int interval = SAMPLE_INTERVAL_SEC;
+	int opt;
+	while ((opt = getopt(argc, argv, "i:")) != -1) {
+		switch (opt) {
+		case 'i':
+			if (atoi(optarg) <= 0)
+				goto usage;
+			interval = atoi(optarg);
+			break;
+		default:
+			goto usage;
+		}
 	}
+	if (optind != argc - 1 || parse_pid(argv[optind], &pid))
+		goto usage;
 
 	ncpus = libbpf_num_possible_cpus();
 	if (ncpus <= 0) {
@@ -352,7 +363,7 @@ int main(int argc, char **argv)
 	fprintf(stderr, "Watching PID %d; Ctrl-C to stop.\n", pid);
 	prev_wall = now_ns();
 	while (!stopping) {
-		sleep(SAMPLE_INTERVAL_SEC);
+		sleep(interval);
 		if (stopping)
 			break; /* don't emit a partial interval */
 
@@ -392,4 +403,10 @@ out:
 	free(types_percpu);
 	free(percpu);
 	return ret;
+usage:
+	fprintf(stderr,
+		"Usage: %s [-i SEC] PID\n"
+		"  -i SEC  sampling interval in seconds (default 1)\n",
+		argv[0]);
+	return 1;
 }
