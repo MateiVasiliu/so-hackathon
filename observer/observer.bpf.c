@@ -68,6 +68,18 @@ static __always_inline __u32 duration_bucket(__u64 ns)
 	return 4;
 }
 
+static __always_inline __u32 log2_bucket(__u64 ns)
+{
+	__u32 b = 0;
+	int i;
+
+	for (i = 0; i < 63 && ns > 1; i++) {
+		ns >>= 1;
+		b++;
+	}
+	return b < LOG2_BUCKETS ? b : LOG2_BUCKETS - 1;
+}
+
 SEC("tracepoint/raw_syscalls/sys_enter")
 int on_sys_enter(void *ctx)
 {
@@ -122,6 +134,7 @@ int on_sys_exit(struct trace_event_raw_sys_exit *ctx)
 		__u32 idx = duration_bucket(duration);
 		st->duration_hist[idx]++;
 		st->syscall_time_ns += duration;
+		st->log2_hist[log2_bucket(duration)]++;
 		if (ctx->ret < 0) {
 			st->errors++;
 		}

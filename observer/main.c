@@ -43,6 +43,8 @@ static void stats_add(struct syscall_stats *dst,
 
 	for (b = 0; b < SYSCALL_HIST_BUCKETS; b++)
 		dst->duration_hist[b] += src->duration_hist[b];
+	for (b = 0; b < LOG2_BUCKETS; b++)
+		dst->log2_hist[b] += src->log2_hist[b];
 
 	dst->errors += src->errors;
 	dst->unmatched_exits += src->unmatched_exits;
@@ -61,6 +63,8 @@ static void stats_sub(struct syscall_stats *dst,
 
 	for (b = 0; b < SYSCALL_HIST_BUCKETS; b++)
 		dst->duration_hist[b] -= src->duration_hist[b];
+	for (b = 0; b < LOG2_BUCKETS; b++)
+		dst->log2_hist[b] -= src->log2_hist[b];
 
 	dst->errors -= src->errors;
 	dst->unmatched_exits -= src->unmatched_exits;
@@ -154,6 +158,36 @@ static __u64 now_ns(void)
 	return ts.tv_sec * 1000000000ULL + ts.tv_nsec;
 }
 
+/* Upper bound (ns) of the log2 bucket */
+static __u64 percentile(const __u64 *hist, double p)
+{
+	__u64 total = 0, sum = 0;
+	int b;
+
+	for (b = 0; b < LOG2_BUCKETS; b++)
+		total += hist[b]; /* (1) */
+	if (!total)
+		return 0;
+
+	for (b = 0; b < LOG2_BUCKETS; b++) {
+		sum += hist[b];
+		if (sum >= p * total) /* (2) */
+			return 2ULL << b;
+	}
+	return 0;
+}
+
+/* Upper bound (ns) of the highest non-empty log2 bucket */
+static __u64 hist_max(const __u64 *hist)
+{
+	int b;
+
+	for (b = LOG2_BUCKETS - 1; b >= 0; b--) /* (3) */
+		if (hist[b])
+			return 2ULL << b;
+	return 0;
+}
+
 static void print_sample(pid_t pid, const struct syscall_stats *s,
 			 const struct syscall_stats *total, __u64 wall_ns)
 {
@@ -174,7 +208,11 @@ static void print_sample(pid_t pid, const struct syscall_stats *s,
 	for (b = 0; b < SYSCALL_HIST_BUCKETS; b++)
 		printf("%s%llu", b ? "," : "",
 		       (unsigned long long)s->duration_hist[b]);
-	printf("],\"cpu_time_ms\":%llu",
+	printf("]");
+	printf(",\"p50_us\":%.1f", percentile(s->log2_hist, 0.5) / 1000.0);
+	printf(",\"p99_us\":%.1f", percentile(s->log2_hist, 0.99) / 1000.0);
+	printf(",\"max_us\":%.1f", hist_max(s->log2_hist) / 1000.0);
+	printf(",\"cpu_time_ms\":%llu",
 	       (unsigned long long)(total->cpu_time_ns / 1000000));
 	/* wall_ns is the real time that passed */
 	printf(",\"cpu_percent\":%.1f",
