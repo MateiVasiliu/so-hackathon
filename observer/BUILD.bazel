@@ -45,6 +45,7 @@ cc_binary(
     srcs = [
         "main.c",
         "observer.h",
+        "syscall_names.h",
     ],
     copts = [
         "-Wall",
