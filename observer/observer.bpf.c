@@ -1,5 +1,6 @@
 #include "vmlinux.h"
 #include <bpf/bpf_helpers.h>
+#include <bpf/bpf_tracing.h>
 #include "observer.h"
 
 #define NSEC_PER_USEC 1000ULL
@@ -16,6 +17,14 @@ struct {
 	__type(key, __u64);   /* pid_tgid */
 	__type(value, __u64); /* entry time, ns */
 } syscall_start SEC(".maps");
+
+/* The time each thread was last switched in */
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 16384);
+	__type(key, __u32);   /* tid */
+	__type(value, __u64); /* switch-in time, ns */
+} oncpu_start SEC(".maps");
 
 struct {
 	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
@@ -122,5 +131,38 @@ int on_thread_exit(void *ctx)
 		return 0;
 
 	bpf_map_delete_elem(&syscall_start, &pid_tgid);
+	return 0;
+}
+
+SEC("tp_btf/sched_switch")
+int BPF_PROG(on_sched_switch, bool preempt, struct task_struct *prev,
+	     struct task_struct *next)
+{
+	__u64 now = bpf_ktime_get_ns();
+	struct syscall_stats *s;
+	__u64 *start;
+	__u32 tid;
+
+	/* prev is leaving the CPU */
+	if (prev->tgid == target_tgid) {
+		tid = prev->pid;
+		start = bpf_map_lookup_elem(&oncpu_start, &tid);
+		s = this_cpu_stats();
+		if (s) {
+			if (start)
+				s->cpu_time_ns += now - *start;
+			if (preempt)
+				s->involuntary_switches++;
+			else
+				s->voluntary_switches++;
+		}
+		bpf_map_delete_elem(&oncpu_start, &tid);
+	}
+
+	/* next is getting the CPU */
+	if (next->tgid == target_tgid) {
+		tid = next->pid;
+		bpf_map_update_elem(&oncpu_start, &tid, &now, BPF_ANY);
+	}
 	return 0;
 }
