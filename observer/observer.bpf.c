@@ -175,8 +175,12 @@ int on_thread_exit(void *ctx)
 
 SEC("tp_btf/sched_switch")
 int BPF_PROG(on_sched_switch, bool preempt, struct task_struct *prev,
-	     struct task_struct *next)
+	     struct task_struct *next, unsigned int prev_state)
 {
+	/* Involuntary = prev still had work to do: preempted in the kernel, or
+	 * switched out while still runnable (prev_state == TASK_RUNNING). */
+	bool involuntary = preempt || prev_state == 0;
+
 	__u64 now = bpf_ktime_get_ns();
 	struct syscall_stats *s;
 	__u64 *start;
@@ -190,7 +194,7 @@ int BPF_PROG(on_sched_switch, bool preempt, struct task_struct *prev,
 		if (s) {
 			if (start)
 				s->cpu_time_ns += now - *start;
-			if (preempt)
+			if (involuntary)
 				s->involuntary_switches++;
 			else
 				s->voluntary_switches++;
