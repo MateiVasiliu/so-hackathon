@@ -10,7 +10,7 @@
 struct syscall_type_stats {
 	// number of calls per syscall type
 	__u64 no_of_calls;
-	// number of errors 
+	// number of errors
 	__u64 errors;
 	// total time running (ns)
 	__u64 total_time;
