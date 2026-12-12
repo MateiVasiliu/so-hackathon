@@ -4,7 +4,8 @@
 
 /* <10us, <100us, <1ms, <10ms, >=10ms */
 #define SYSCALL_HIST_BUCKETS 5
-
+/* log2 buckets: bucket b holds duration in [2^b, 2^(b+1)) ns*/
+#define LOG2_BUCKETS 40
 struct syscall_stats {
 	/* Completed syscalls, bucketed by duration. */
 	__u64 duration_hist[SYSCALL_HIST_BUCKETS];
@@ -22,6 +23,8 @@ struct syscall_stats {
 	__u64 involuntary_switches;
 	/* the sum of the total duration of all syscalls*/
 	__u64 syscall_time_ns;
+	/* completed syscalls, bucketed by log2 of duration */
+	__u64 log2_hist[LOG2_BUCKETS];
 };
 
 #endif /* OBSERVER_H */
