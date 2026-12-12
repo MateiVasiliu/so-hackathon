@@ -24,6 +24,16 @@ struct {
 	__type(value, struct syscall_stats);
 } stats SEC(".maps");
 
+
+
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+	__uint(max_entries, MAX_SYSCALL_ENTRIES);	// range for syscall - hundreds on linux for saftey
+	__type(key, __u32); // syscall_number
+	__type(value, struct syscall_type_stats);	// syscall stats per type
+} stats_per_syscall SEC(".maps"); 
+
+
 static __always_inline bool is_target(__u64 pid_tgid)
 {
 	return (pid_tgid >> 32) == target_tgid;
@@ -92,7 +102,7 @@ int on_sys_exit(struct trace_event_raw_sys_exit *ctx)
 			return 0;
 		}
 
-		__u64 *start_time =
+		__u64 *start_time = 
 			bpf_map_lookup_elem(&syscall_start, &pid_tgid);
 		if (!start_time) {
 			st->unmatched_exits++;
@@ -101,12 +111,28 @@ int on_sys_exit(struct trace_event_raw_sys_exit *ctx)
 		__u64 start_time_value = *start_time;
 		bpf_map_delete_elem(&syscall_start, &pid_tgid);
 		__u64 duration = bpf_ktime_get_ns() - start_time_value;
-
+		
 		__u32 idx = duration_bucket(duration);
 		st->duration_hist[idx]++;
 
 		if (ctx->ret < 0) {
 			st->errors++;
+		}
+
+		// breakdown per syscall
+		if (ctx->id >= 0 && ctx->id < MAX_SYSCALL_ENTRIES) {
+			__u32 syscall_nr = ctx->id; 	
+			struct syscall_type_stats *type_st = bpf_map_lookup_elem(&stats_per_syscall, &syscall_nr);  
+			if (!type_st) {
+				return 0;
+			}
+
+			type_st->no_of_calls++;
+			type_st->total_time += duration;
+			if (ctx->ret < 0) {
+				type_st->errors++;
+			}
+			type_st->histogram[idx]++;
 		}
 	}
 	return 0;
