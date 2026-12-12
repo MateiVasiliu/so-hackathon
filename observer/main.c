@@ -86,7 +86,7 @@ static int read_totals(const struct bpf_map *map, struct syscall_stats *percpu,
 }
 
 static void stats_add_on_type(struct syscall_type_stats *dst,
-			  const struct syscall__type_stats *src)
+			  const struct syscall_type_stats *src)
 {
 	int b;
 
@@ -111,20 +111,21 @@ static void stats_sub_on_type(struct syscall_type_stats *dst,
 	dst->total_time -= src->total_time;
 }
 
-static int read_totals(const struct bpf_map *map, struct syscall_stats *percpu,
-			   int ncpus, struct syscall_stats *total)
+static int read_totals_per_type(const struct bpf_map *map, struct syscall_type_stats *percpu,
+			   int ncpus, struct syscall_type_stats *total)
 {
-	__u32 zero = 0;
+	//__u32 zero = 0;
+	memset(total, 0, MAX_SYSCALL_ENTRIES * sizeof(struct syscall_type_stats));
 
 	for (int i = 0; i < MAX_SYSCALL_ENTRIES; i++) {
-		int ret_code = bpf_map__lookup_elem(map, &zero, sizeof(zero), percpu, ncpus * sizeof(struct syscall_type_stats), 0);
+		__u32 key = i;
+		int ret_code = bpf_map__lookup_elem(map, &key, sizeof(key), percpu, ncpus * sizeof(struct syscall_type_stats), 0);
 		if (ret_code < 0) {
 			return ret_code;
 		}
 	
-		memset(total, 0, sizeof(*total));
 		for (int j = 0; j < ncpus; j++) {
-			stats_add(total, &percpu[i]);
+			stats_add_on_type(&total[i], &percpu[j]);
 		}
 	}
 	return 0;
@@ -153,6 +154,17 @@ static void print_sample(pid_t pid, const struct syscall_stats *s)
 	fflush(stdout);
 }
 
+void print_syscall_breakdown(struct syscall_type_stats *types_curr, struct syscall_type_stats *types_prev, pid_t pid)
+{
+	for (int i = 0; i < MAX_SYSCALL_ENTRIES; i++) {
+			struct syscall_type_stats copy = types_curr[i];
+			stats_sub_on_type(&copy, &types_prev[i]);
+			if (copy.no_of_calls > 0) {
+				// TODO new print_sample
+			}
+		}
+}
+
 int main(int argc, char **argv)
 {
 	struct syscall_stats prev = {0}, cur, delta;
@@ -162,6 +174,8 @@ int main(int argc, char **argv)
 	int ncpus;
 	pid_t pid;
 	int err;
+
+	struct syscall_type_stats *types_prev = NULL, *types_curr = NULL, *types_percpu = NULL;
 
 	if (argc != 2 || parse_pid(argv[1], &pid)) {
 		fprintf(stderr, "Usage: %s PID\n", argv[0]);
@@ -177,6 +191,25 @@ int main(int argc, char **argv)
 
 	percpu = calloc(ncpus, sizeof(*percpu));
 	if (!percpu) {
+		perror("calloc");
+		goto out;
+	}
+
+	// prev and cur vars for the breakdown - arrays for types
+	types_prev = calloc(MAX_SYSCALL_ENTRIES, sizeof(struct syscall_type_stats));
+	if (!types_prev) {
+		perror("calloc");
+		goto out;
+	}
+
+	types_curr = calloc(MAX_SYSCALL_ENTRIES, sizeof(struct syscall_type_stats));
+	if (!types_curr) {
+		perror("calloc");
+		goto out;
+	}
+
+	types_percpu = calloc(ncpus, sizeof(struct syscall_type_stats));
+	if (!types_percpu) {
 		perror("calloc");
 		goto out;
 	}
@@ -216,11 +249,25 @@ int main(int argc, char **argv)
 		stats_sub(&delta, &prev);
 		prev = cur;
 		print_sample(pid, &delta);
+
+		err = read_totals_per_type(skel->maps.stats_per_syscall, types_percpu, ncpus, types_curr);
+		if (err) {
+			fprintf(stderr, "Failed to read stats: %s\n",
+				strerror(-err));
+			goto out;
+		}
+
+		print_syscall_breakdown(types_curr, types_prev, pid);
+
+		memcpy(types_prev, types_curr, MAX_SYSCALL_ENTRIES * sizeof(struct syscall_type_stats));
 	}
 	ret = 0;
 
 out:
 	observer_bpf__destroy(skel);
+	free(types_prev);
+	free(types_curr);
+	free(types_percpu);
 	free(percpu);
 	return ret;
 }
