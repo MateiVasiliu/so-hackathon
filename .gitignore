@@ -1,0 +1,12 @@
+# Bazel output symlinks and lockfile
+bazel-*
+MODULE.bazel.lock
+
+# Local editor setup (clangd include paths)
+compile_flags.txt
+
+# Logs written by the io-intensive workloads while they run
+**/updates.log
+
+# Python
+__pycache__/
