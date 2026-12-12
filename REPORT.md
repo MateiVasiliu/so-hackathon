@@ -33,8 +33,13 @@ bazel build //...
 scripts/run_all.sh        
 ```
 
-`scripts/plot_results.py` reads `results/*.json`, writes the figures in
-`plots/` and prints the summary table below. It drops the first sample of each
+`scripts/run_all.sh` builds the project, runs all 18 combinations and writes
+fresh output to `results/` and `plots/`. The artefacts this report is based on
+are kept separately in `artefacts/results/` and `artefacts/plots/`, so a new
+run (or `run.sh`) does not overwrite them.
+
+`scripts/plot_results.py` reads `results/*.json` (or `--results DIR`), writes
+the figures (`--out DIR`) and prints the summary table below. It drops the first sample of each
 run, which only covers the time before the target was resumed.
 
 ## 2. How the observer works
@@ -99,9 +104,9 @@ they are `access`, `ioctl`, `futex` and `unlink`.
 
 ## 4. Which IPC mechanism makes the most system calls? Why?
 
-![Total syscalls per run](plots/syscall_totals.png)
+![Total syscalls per run](artefacts/plots/syscall_totals.png)
 
-![Syscall mix per variant](plots/top_syscalls_consumer.png)
+![Syscall mix per variant](artefacts/plots/top_syscalls_consumer.png)
 
 | consumer | shm | unix | net |
 |---|---|---|---|
@@ -148,7 +153,7 @@ on each side even when nobody waits.
 
 ## 6. How does the histogram change between `cpu-intensive` and `io-intensive`?
 
-![Syscall duration distribution, consumer](plots/duration_hist_consumer.png)
+![Syscall duration distribution, consumer](artefacts/plots/duration_hist_consumer.png)
 
 | consumer | <10us | <100us | <1ms | <10ms | >=10ms | CPU | time in syscalls |
 |---|---|---|---|---|---|---|---|
@@ -209,10 +214,11 @@ The duration includes blocking, so a few `cpu-intensive` calls are also long.
 
 * `-i SEC`: sampling interval.
 * `dashboard/`: live web dashboard of the observer output
-![Dashboard overview](image.png)
+![Dashboard overview](artefacts/plots/dashboard.png)
 
 * `scripts/run_from_start.sh`, `run_all.sh`, `plot_results.py`: measurement
   from the first syscall, all 18 runs, plots and summary table.
 
 ## 9. AI Support
 Generating scripts for beautifying plots, dynamic dashboard generating, fixed bugs in source code, clarifying concepts (eBPF, tracepoint, Bazel, log2-percentiles).
+We ussed guiding with TODOs, it never provided code completely, checked reports/plots on the resulted data.

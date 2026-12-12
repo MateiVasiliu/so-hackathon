@@ -10,3 +10,7 @@ compile_flags.txt
 
 # Python
 __pycache__/
+
+# Fresh output of run.sh / scripts/run_all.sh (submitted copies: artefacts/)
+/results/
+/plots/
