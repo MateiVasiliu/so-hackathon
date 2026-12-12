@@ -85,6 +85,51 @@ static int read_totals(const struct bpf_map *map, struct syscall_stats *percpu,
 	return 0;
 }
 
+static void stats_add_on_type(struct syscall_type_stats *dst,
+			  const struct syscall__type_stats *src)
+{
+	int b;
+
+	for (b = 0; b < SYSCALL_HIST_BUCKETS; b++)
+		dst->histogram[b] += src->histogram[b];
+
+	dst->no_of_calls += src->no_of_calls;
+	dst->errors += src->errors;
+	dst->total_time += src->total_time;
+}
+
+static void stats_sub_on_type(struct syscall_type_stats *dst,
+			  const struct syscall_type_stats *src)
+{
+	int b;
+
+	for (b = 0; b < SYSCALL_HIST_BUCKETS; b++)
+		dst->histogram[b] -= src->histogram[b];
+
+	dst->no_of_calls -= src->no_of_calls;
+	dst->errors -= src->errors;
+	dst->total_time -= src->total_time;
+}
+
+static int read_totals(const struct bpf_map *map, struct syscall_stats *percpu,
+			   int ncpus, struct syscall_stats *total)
+{
+	__u32 zero = 0;
+
+	for (int i = 0; i < MAX_SYSCALL_ENTRIES; i++) {
+		int ret_code = bpf_map__lookup_elem(map, &zero, sizeof(zero), percpu, ncpus * sizeof(struct syscall_type_stats), 0);
+		if (ret_code < 0) {
+			return ret_code;
+		}
+	
+		memset(total, 0, sizeof(*total));
+		for (int j = 0; j < ncpus; j++) {
+			stats_add(total, &percpu[i]);
+		}
+	}
+	return 0;
+}
+
 static void print_sample(pid_t pid, const struct syscall_stats *s)
 {
 	unsigned long long calls = 0;
