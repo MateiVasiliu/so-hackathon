@@ -53,29 +53,35 @@ static void stats_sub(struct syscall_stats *dst,
 			  const struct syscall_stats *src)
 {
 	/* TODO 5: dst -= src, field by field (see stats_add()). */
-	(void)dst;
-	(void)src;
+	int b;
+
+	for (b = 0; b < SYSCALL_HIST_BUCKETS; b++)
+		dst->duration_hist[b] -= src->duration_hist[b];
+
+	dst->errors -= src->errors;
+	dst->unmatched_exits -= src->unmatched_exits;
+	dst->start_failures -= src->start_failures;
 }
 
 static int read_totals(const struct bpf_map *map, struct syscall_stats *percpu,
 			   int ncpus, struct syscall_stats *total)
 {
 	__u32 zero = 0;
-	int cpu;
-	int err;
 
 	/*
 	 * TODO 6: stats is a PERCPU_ARRAY. Read key 0 into percpu (one entry
 	 * per CPU) with bpf_map__lookup_elem() and sum all entries into total.
 	 */
-	(void)map;
-	(void)percpu;
-	(void)ncpus;
-	(void)zero;
-	(void)cpu;
-	(void)err;
-	(void)stats_add;
+	int ret_code = bpf_map__lookup_elem(map, &zero, sizeof(zero), percpu, ncpus * sizeof(struct syscall_stats), 0);
+	if (ret_code < 0) {
+		return ret_code;
+	}
+	
 	memset(total, 0, sizeof(*total));
+	for (int i = 0; i < ncpus; i++) {
+		stats_add(total, &percpu[i]);
+	}
+
 	return 0;
 }
 
