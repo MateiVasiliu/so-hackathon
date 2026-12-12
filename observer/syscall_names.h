@@ -1,7 +1,5 @@
-/* Generated from asm/unistd_64.h - do not edit. */
+/* Generated from asm/unistd_64.h - do not edit. 
 
-
-/*{   echo '/* Generated from asm/unistd_64.h - do not edit. \';
    echo 'static const char *const syscall_names[] = {';
 	awk '/^#define __NR_/ { sub("__NR_", "", $2); printf "\t[%s] = \"%s\",\n", $3, $2 }' /usr/include/x86_64-linux-gnu/asm/unistd_64.h;   echo '};'; } > observer/syscall_names.h
 */
