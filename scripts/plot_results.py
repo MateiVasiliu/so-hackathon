@@ -96,9 +96,15 @@ def save(fig, out_dir, name):
     print(f"wrote {path}")
 
 
-def plot_syscall_rate(runs, out_dir):
-    """Mean syscalls per second, grouped by workload, one bar per IPC."""
-    fig, axes = plt.subplots(1, len(ROLES), figsize=(11, 4), squeeze=False)
+def plot_syscall_totals(runs, out_dir):
+    """Total syscalls per run, grouped by workload, one bar per IPC.
+
+    Every variant of a workload moves the same messages, so the total is
+    comparable across IPC mechanisms; a mean per second is not, because the
+    runs last different times (a TCP producer can finish in one second).
+    """
+    fig, axes = plt.subplots(1, len(ROLES), figsize=(11, 4), squeeze=False,
+                             layout="constrained")
     width = 0.26
     for ax, role in zip(axes[0], ROLES):
         for i, ipc in enumerate(IPCS):
@@ -108,17 +114,21 @@ def plot_syscall_rate(runs, out_dir):
                 if samples is None:
                     continue
                 xs.append(w + (i - 1) * width)
-                ys.append(mean(s.get("syscall_count", 0) for s in samples))
+                ys.append(sum(s.get("syscall_count", 0) for s in samples))
             bars = ax.bar(xs, ys, width - 0.02, label=ipc,
                           color=IPC_COLORS[ipc])
-            ax.bar_label(bars, fmt="%.0f", fontsize=7, color=TEXT, padding=2)
+            ax.bar_label(bars, fmt="%d", fontsize=7, color=TEXT, padding=2)
+        ax.set_yscale("log")
         ax.set_xticks(range(len(WORKLOADS)), WORKLOADS)
         ax.set_title(role, color=TEXT, fontsize=11)
-        ax.set_ylabel("syscalls / second (mean)", color=TEXT)
+        ax.set_ylabel("syscalls per run (log scale)", color=TEXT)
         style_axes(ax)
-    axes[0][0].legend(title="IPC", frameon=False, fontsize=9)
-    fig.suptitle("Syscall rate per IPC mechanism", color=TEXT)
-    save(fig, out_dir, "syscall_rate.png")
+    axes[0][0].legend(title="IPC", frameon=False, fontsize=9,
+                      loc="upper left")
+    fig.suptitle("Total syscalls per run (market-data: 100 messages, "
+                 "io-intensive: 10,000, cpu-intensive: 10,000 values, "
+                 "50,000 for shm)", color=TEXT, fontsize=11)
+    save(fig, out_dir, "syscall_totals.png")
 
 
 def plot_duration_hist(runs, out_dir, role):
@@ -254,13 +264,14 @@ def plot_timeseries(runs, out_dir, role, field, ylabel):
 def print_summary(runs):
     """Markdown table with the numbers behind the figures."""
     print()
-    print("| workload | ipc | role | samples | syscalls/s | errors/s "
-          "| cpu % | ctx switches/s | top syscall |")
-    print("|---|---|---|---|---|---|---|---|---|")
+    print("| workload | ipc | role | samples | syscalls | syscalls/s "
+          "| errors/s | cpu % | ctx switches/s | top syscall |")
+    print("|---|---|---|---|---|---|---|---|---|---|")
     for (w, i, r), samples in sorted(runs.items()):
         totals = syscall_totals(samples)
         top = max(totals, key=totals.get) if totals else "-"
         print(f"| {w} | {i} | {r} | {len(samples)} "
+              f"| {sum(s.get('syscall_count', 0) for s in samples)} "
               f"| {mean(s.get('syscall_count', 0) for s in samples):.0f} "
               f"| {mean(s.get('syscall_errors', 0) for s in samples):.1f} "
               f"| {mean(s.get('cpu_percent', 0) for s in samples):.1f} "
@@ -283,7 +294,7 @@ def main():
         sys.exit(f"no samples found in {args.results}/*.json")
     os.makedirs(args.out, exist_ok=True)
 
-    plot_syscall_rate(runs, args.out)
+    plot_syscall_totals(runs, args.out)
     for role in ROLES:
         if not any(r == role for _, _, r in runs):
             continue
