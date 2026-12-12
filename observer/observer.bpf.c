@@ -39,8 +39,16 @@ static __always_inline struct syscall_stats *this_cpu_stats(void)
 static __always_inline __u32 duration_bucket(__u64 ns)
 {
 	/* TODO 1: Map ns to a bucket: <10us, <100us, <1ms, <10ms, >=10ms. */
-	(void)ns;
-	return 0;
+	/* ns is the duration of a syscall */
+	if (ns < 10 * NSEC_PER_USEC)
+		return 0;
+	if (ns < 100 * NSEC_PER_USEC)
+		return 1;
+	if (ns < NSEC_PER_MSEC)
+		return 2;
+	if (ns < 10 * NSEC_PER_MSEC)
+		return 3;
+	return 4;
 }
 
 SEC("tracepoint/raw_syscalls/sys_enter")
@@ -51,6 +59,19 @@ int on_sys_enter(void *ctx)
 	 * entry timestamp (bpf_ktime_get_ns()) in syscall_start, keyed by
 	 * pid_tgid. Increment start_failures if the update fails.
 	 */
+	/* pid_tgid = (TGID << 32) | TID */
+	__u64 pid_tgid = bpf_get_current_pid_tgid();
+	__u64 ts;
+
+	if (!is_target(pid_tgid))
+		return 0;
+
+	ts = bpf_ktime_get_ns();
+	if (bpf_map_update_elem(&syscall_start, &pid_tgid, &ts, BPF_ANY) < 0) {
+		struct syscall_stats *s = this_cpu_stats();
+		if (s)
+			s->start_failures++;
+	}
 	return 0;
 }
 
