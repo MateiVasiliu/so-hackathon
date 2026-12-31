@@ -199,7 +199,9 @@ The duration includes blocking, so a few `cpu-intensive` calls are also long.
 * `cpu_time_ms`, `cpu_percent`, voluntary / involuntary context
   switches.
 * Used `sched_switch` - on-CPU time per thread between switch-in and
-  switch-out; a preempted thread counts as involuntary.
+  switch-out; a switch is involuntary when the thread was preempted or
+  was still runnable (`prev_state == 0`), the same rule the kernel uses
+  for `nvcsw` / `nivcsw` in `/proc/PID/status`.
 *  Waiting for (voluntary switches) and computing (`cpu-intensive`
   90-99 % CPU) versus waiting for I/O (`io-intensive` 18-26 %).
 
@@ -218,6 +220,26 @@ The duration includes blocking, so a few `cpu-intensive` calls are also long.
 
 * `scripts/run_from_start.sh`, `run_all.sh`, `plot_results.py`: measurement
   from the first syscall, all 18 runs, plots and summary table.
+
+### 8.5 Per-thread timeline (Perfetto) and latency alerts
+
+* `-T FILE`: writes a timeline of every thread of the observed process in
+  the Chrome / Perfetto JSON format; open it at https://ui.perfetto.dev.
+  Each thread has a track with `running` (with the CPU), `runnable (waiting
+  for CPU)` and `blocked` slices, plus a second track with its slow syscalls
+  (name, duration, return value).
+* `-s USEC`: a syscall is "slow" if it takes at least USEC (default 100 us).
+* `-a`: prints every slow syscall to stderr as it happens:
+  `[slow] tid 1234 (consumer): fsync took 4.210 ms, ret 0`.
+* Used a `RINGBUF` map: `sched_switch` sends one event per on-CPU and
+  off-CPU interval, `sys_exit` sends slow syscalls. A `HASH` map keeps when
+  and how (runnable or not) each thread left the CPU.
+* Events are submitted with `BPF_RB_NO_WAKEUP` and drained every 100 ms.
+  Waking the observer for each event made it take the CPU from the
+  observed thread, which caused another switch and another event (120 MB of
+  trace in 3.5 s). Lost events are counted and reported at exit.
+* Without `-T` / `-a` nothing is sent and the JSON output is unchanged, so
+  the scripts work as before.
 
 ## 9. AI Support
 Generating scripts for beautifying plots, dynamic dashboard generating, fixed bugs in source code, clarifying concepts (eBPF, tracepoint, Bazel, log2-percentiles).

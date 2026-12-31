@@ -41,4 +41,25 @@ struct syscall_stats {
 	__u64 log2_hist[LOG2_BUCKETS];
 };
 
+/* Timeline (-T) and latency alerts (-a): events sent through a ring buffer. */
+enum timeline_event_type {
+	EV_ONCPU = 1,	/* the thread ran on a CPU during [ts, ts + dur) */
+	EV_OFFCPU = 2,	/* the thread was off CPU during [ts, ts + dur) */
+	EV_SYSCALL = 3, /* a syscall that took at least slow_ns */
+};
+
+/* One event, 64 bytes. Times are bpf_ktime_get_ns() (CLOCK_MONOTONIC). */
+struct timeline_event {
+	__u64 ts;	/* start of the interval, ns */
+	__u64 dur;	/* length of the interval, ns */
+	__s64 ret;	/* EV_SYSCALL: return value */
+	__u32 type;	/* enum timeline_event_type */
+	__u32 tid;	/* thread the event belongs to */
+	__u32 cpu;	/* EV_ONCPU: CPU the thread ran on */
+	__u32 nr;	/* EV_SYSCALL: syscall number */
+	__u32 runnable; /* EV_OFFCPU: 1 = waited for a CPU, 0 = blocked */
+	__u32 pad;
+	char comm[16]; /* thread name */
+};
+
 #endif /* OBSERVER_H */
