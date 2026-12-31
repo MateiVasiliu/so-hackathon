@@ -41,6 +41,67 @@ struct {
 	__type(value, struct syscall_type_stats); // syscall stats per type
 } stats_per_syscall SEC(".maps");
 
+/*
+ * Timeline (-T) and latency alerts (-a). Set by user space before loading;
+ * with events_enabled == false none of the code below sends anything.
+ */
+const volatile bool events_enabled;
+const volatile __u64 slow_ns; /* send syscalls that took at least this long */
+
+/* Events lost because the ring buffer was full (read by user space at exit). */
+__u64 event_drops;
+
+#define PF_EXITING 0x00000004 /* task->flags: the thread is exiting */
+
+/* Ring buffer carrying struct timeline_event to user space */
+struct {
+	__uint(type, BPF_MAP_TYPE_RINGBUF);
+	__uint(max_entries, 1 << 22); /* 4 MiB, shrunk by user space if unused */
+} events SEC(".maps");
+
+/* When a target thread left the CPU, and whether it was still runnable */
+struct offcpu_info {
+	__u64 ts;
+	__u64 runnable;
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 16384);
+	__type(key, __u32); /* tid */
+	__type(value, struct offcpu_info);
+} offcpu_start SEC(".maps");
+
+/* Reserve a zeroed event in the ring buffer, or NULL (disabled or full). */
+static __always_inline struct timeline_event *event_reserve(__u32 type,
+							    __u32 tid)
+{
+	struct timeline_event *e;
+
+	if (!events_enabled)
+		return NULL;
+
+	e = bpf_ringbuf_reserve(&events, sizeof(*e), 0);
+	if (!e) {
+		__sync_fetch_and_add(&event_drops, 1);
+		return NULL;
+	}
+	__builtin_memset(e, 0, sizeof(*e));
+	e->type = type;
+	e->tid = tid;
+	return e;
+}
+
+/*
+ * Events are submitted with BPF_RB_NO_WAKEUP and user space drains the
+ * buffer every 100 ms. Waking the observer for each event would make it take
+ * the CPU from the thread it watches: another switch, another event, ...
+ */
+static __always_inline void event_submit(struct timeline_event *e)
+{
+	bpf_ringbuf_submit(e, BPF_RB_NO_WAKEUP);
+}
+
 static __always_inline bool is_target(__u64 pid_tgid)
 {
 	return (pid_tgid >> 32) == target_tgid;
@@ -139,6 +200,21 @@ int on_sys_exit(struct trace_event_raw_sys_exit *ctx)
 			st->errors++;
 		}
 
+		/* Slow syscall: a slice on the thread's syscall track */
+		if (events_enabled && duration >= slow_ns) {
+			struct timeline_event *e =
+				event_reserve(EV_SYSCALL, (__u32)pid_tgid);
+
+			if (e) {
+				e->ts = start_time_value;
+				e->dur = duration;
+				e->ret = ctx->ret;
+				e->nr = ctx->id;
+				bpf_get_current_comm(e->comm, sizeof(e->comm));
+				event_submit(e);
+			}
+		}
+
 		// breakdown per syscall
 		if (ctx->id >= 0 && ctx->id < MAX_SYSCALL_ENTRIES) {
 			__u32 syscall_nr = ctx->id;
@@ -173,6 +249,57 @@ int on_thread_exit(void *ctx)
 	return 0;
 }
 
+/* Timeline: the thread ran on this CPU from start to now. */
+static __always_inline void emit_oncpu(struct task_struct *task, __u32 tid,
+				       __u64 start, __u64 now)
+{
+	struct timeline_event *e = event_reserve(EV_ONCPU, tid);
+
+	if (!e)
+		return;
+	e->ts = start;
+	e->dur = now - start;
+	e->cpu = bpf_get_smp_processor_id();
+	bpf_probe_read_kernel_str(e->comm, sizeof(e->comm), task->comm);
+	event_submit(e);
+}
+
+/* Timeline: remember when and why the thread left the CPU. */
+static __always_inline void record_offcpu(struct task_struct *task, __u32 tid,
+					  __u64 now, bool involuntary)
+{
+	struct offcpu_info info = { .ts = now, .runnable = involuntary };
+
+	/* An exiting thread never comes back: don't leave an entry behind. */
+	if (!events_enabled || (task->flags & PF_EXITING))
+		return;
+	bpf_map_update_elem(&offcpu_start, &tid, &info, BPF_ANY);
+}
+
+/* Timeline: the thread is back on a CPU; send the off-CPU gap before it. */
+static __always_inline void emit_offcpu(struct task_struct *task, __u32 tid,
+					__u64 now)
+{
+	struct offcpu_info *info;
+	struct timeline_event *e;
+
+	if (!events_enabled)
+		return;
+	info = bpf_map_lookup_elem(&offcpu_start, &tid);
+	if (!info)
+		return;
+
+	e = event_reserve(EV_OFFCPU, tid);
+	if (e) {
+		e->ts = info->ts;
+		e->dur = now - info->ts;
+		e->runnable = info->runnable;
+		bpf_probe_read_kernel_str(e->comm, sizeof(e->comm), task->comm);
+		event_submit(e);
+	}
+	bpf_map_delete_elem(&offcpu_start, &tid);
+}
+
 SEC("tp_btf/sched_switch")
 int BPF_PROG(on_sched_switch, bool preempt, struct task_struct *prev,
 	     struct task_struct *next, unsigned int prev_state)
@@ -199,12 +326,16 @@ int BPF_PROG(on_sched_switch, bool preempt, struct task_struct *prev,
 			else
 				s->voluntary_switches++;
 		}
+		if (start)
+			emit_oncpu(prev, tid, *start, now);
 		bpf_map_delete_elem(&oncpu_start, &tid);
+		record_offcpu(prev, tid, now, involuntary);
 	}
 
 	/* next is getting the CPU */
 	if (next->tgid == target_tgid) {
 		tid = next->pid;
+		emit_offcpu(next, tid, now);
 		bpf_map_update_elem(&oncpu_start, &tid, &now, BPF_ANY);
 	}
 	return 0;

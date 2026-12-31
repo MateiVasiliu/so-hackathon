@@ -197,6 +197,176 @@ static __u64 hist_max(const __u64 *hist)
 	return 0;
 }
 
+/*
+ * Timeline (-T FILE) and latency alerts (-a).
+ *
+ * The BPF side sends struct timeline_event records through a ring buffer.
+ * They are written as a Chrome/Perfetto JSON trace (open it at
+ * https://ui.perfetto.dev) and/or printed to stderr when a syscall is slow.
+ * Each thread gets two tracks: scheduling (running / runnable / blocked)
+ * and its slow syscalls.
+ */
+#define SYSCALL_TRACK_OFFSET 10000000 /* fake tid of a thread's syscall track */
+
+struct timeline {
+	FILE *trace;	  /* JSON trace, or NULL */
+	int alerts;	  /* print slow syscalls to stderr */
+	pid_t pid;	  /* observed process */
+	__u64 base_ns;	  /* time 0 of the trace */
+	long nevents;	  /* records written to the trace */
+	__u32 named[4096]; /* threads whose tracks already have a name */
+	int nnamed;
+};
+
+/* Copy a thread name into a JSON string, without quotes or control chars. */
+static void json_comm(char *dst, size_t size, const char *comm)
+{
+	size_t i;
+
+	for (i = 0; i + 1 < size && i < 16 && comm[i]; i++)
+		dst[i] = (comm[i] == '"' || comm[i] == '\\' || comm[i] < 32) ?
+				 '_' :
+				 comm[i];
+	dst[i] = '\0';
+}
+
+/* Separator before each record of the JSON array. */
+static void trace_sep(struct timeline *t)
+{
+	fputs(t->nevents++ ? ",\n" : "\n", t->trace);
+}
+
+static double trace_us(const struct timeline *t, __u64 ns)
+{
+	return ns > t->base_ns ? (ns - t->base_ns) / 1000.0 : 0.0;
+}
+
+/* The first time a thread shows up, name its two tracks and keep them together. */
+static void trace_name_thread(struct timeline *t, __u32 tid, const char *comm)
+{
+	char name[32];
+	int i;
+
+	for (i = 0; i < t->nnamed; i++)
+		if (t->named[i] == tid)
+			return;
+	if (t->nnamed == (int)ARRAY_SIZE(t->named))
+		return;
+	t->named[t->nnamed++] = tid;
+
+	json_comm(name, sizeof(name), comm);
+	trace_sep(t);
+	fprintf(t->trace,
+		"{\"ph\":\"M\",\"pid\":%d,\"tid\":%u,\"name\":\"thread_name\","
+		"\"args\":{\"name\":\"%s %u\"}}",
+		t->pid, tid, name, tid);
+	trace_sep(t);
+	fprintf(t->trace,
+		"{\"ph\":\"M\",\"pid\":%d,\"tid\":%u,\"name\":\"thread_name\","
+		"\"args\":{\"name\":\"%s %u syscalls\"}}",
+		t->pid, tid + SYSCALL_TRACK_OFFSET, name, tid);
+	trace_sep(t);
+	fprintf(t->trace,
+		"{\"ph\":\"M\",\"pid\":%d,\"tid\":%u,\"name\":\"thread_sort_index\","
+		"\"args\":{\"sort_index\":%u}}",
+		t->pid, tid, 2 * tid);
+	trace_sep(t);
+	fprintf(t->trace,
+		"{\"ph\":\"M\",\"pid\":%d,\"tid\":%u,\"name\":\"thread_sort_index\","
+		"\"args\":{\"sort_index\":%u}}",
+		t->pid, tid + SYSCALL_TRACK_OFFSET, 2 * tid + 1);
+}
+
+/* One complete ("X") slice: a coloured bar from ts to ts + dur on a track. */
+static void trace_write(struct timeline *t, const struct timeline_event *e)
+{
+	const char *name;
+	char nrbuf[32];
+
+	trace_name_thread(t, e->tid, e->comm);
+	trace_sep(t);
+
+	switch (e->type) {
+	case EV_ONCPU:
+		fprintf(t->trace,
+			"{\"ph\":\"X\",\"pid\":%d,\"tid\":%u,\"ts\":%.3f,"
+			"\"dur\":%.3f,\"cat\":\"sched\",\"name\":\"running\","
+			"\"args\":{\"cpu\":%u}}",
+			t->pid, e->tid, trace_us(t, e->ts), e->dur / 1000.0,
+			e->cpu);
+		break;
+	case EV_OFFCPU:
+		name = e->runnable ? "runnable (waiting for CPU)" : "blocked";
+		fprintf(t->trace,
+			"{\"ph\":\"X\",\"pid\":%d,\"tid\":%u,\"ts\":%.3f,"
+			"\"dur\":%.3f,\"cat\":\"sched\",\"name\":\"%s\"}",
+			t->pid, e->tid, trace_us(t, e->ts), e->dur / 1000.0,
+			name);
+		break;
+	default: /* EV_SYSCALL */
+		name = syscall_name(e->nr);
+		if (!name) {
+			snprintf(nrbuf, sizeof(nrbuf), "syscall_%u", e->nr);
+			name = nrbuf;
+		}
+		fprintf(t->trace,
+			"{\"ph\":\"X\",\"pid\":%d,\"tid\":%u,\"ts\":%.3f,"
+			"\"dur\":%.3f,\"cat\":\"syscall\",\"name\":\"%s\","
+			"\"args\":{\"nr\":%u,\"ret\":%lld}}",
+			t->pid, e->tid + SYSCALL_TRACK_OFFSET, trace_us(t, e->ts),
+			e->dur / 1000.0, name, e->nr, (long long)e->ret);
+		break;
+	}
+}
+
+/* Called by libbpf for every event taken from the ring buffer. */
+static int on_event(void *ctx, void *data, size_t len)
+{
+	struct timeline *t = ctx;
+	const struct timeline_event *e = data;
+	const char *name;
+
+	if (len < sizeof(*e))
+		return 0;
+
+	if (t->alerts && e->type == EV_SYSCALL) {
+		name = syscall_name(e->nr);
+		fprintf(stderr, "[slow] tid %u (%.16s): ", e->tid, e->comm);
+		if (name)
+			fprintf(stderr, "%s", name);
+		else
+			fprintf(stderr, "syscall %u", e->nr);
+		fprintf(stderr, " took %.3f ms, ret %lld\n", e->dur / 1e6,
+			(long long)e->ret);
+	}
+	if (t->trace)
+		trace_write(t, e);
+	return 0;
+}
+
+/*
+ * Wait one sampling interval; with a ring buffer, drain it every 100 ms.
+ *
+ * The BPF side submits with BPF_RB_NO_WAKEUP, so the observer is never woken
+ * up by an event. Being woken would make it take the CPU from the thread it
+ * watches, causing another context switch, another event, and so on.
+ */
+static void wait_interval(struct ring_buffer *rb, unsigned int sec)
+{
+	__u64 deadline = now_ns() + sec * 1000000000ULL;
+	__u64 now, left;
+
+	if (!rb) {
+		sleep(sec);
+		return;
+	}
+	while (!stopping && (now = now_ns()) < deadline) {
+		left = deadline - now;
+		usleep(left > 100000000ULL ? 100000 : left / 1000 + 1);
+		ring_buffer__consume(rb);
+	}
+}
+
 static void print_sample(pid_t pid, const struct syscall_stats *s,
 			 const struct syscall_stats *total, __u64 wall_ns)
 {
@@ -294,17 +464,37 @@ int main(int argc, char **argv)
 	__u64 prev_wall, wall;
 	unsigned int interval = SAMPLE_INTERVAL_SEC;
 	int opt;
-	while ((opt = getopt(argc, argv, "i:")) != -1) {
+
+	/* Timeline / alerts: see struct timeline above. */
+	static struct timeline tl;
+	struct ring_buffer *rb = NULL;
+	const char *trace_path = NULL;
+	unsigned int slow_us = 100;
+	int events;
+
+	while ((opt = getopt(argc, argv, "i:T:s:a")) != -1) {
 		switch (opt) {
 		case 'i':
 			if (atoi(optarg) <= 0)
 				goto usage;
 			interval = atoi(optarg);
 			break;
+		case 'T':
+			trace_path = optarg;
+			break;
+		case 's':
+			if (atoi(optarg) <= 0)
+				goto usage;
+			slow_us = atoi(optarg);
+			break;
+		case 'a':
+			tl.alerts = 1;
+			break;
 		default:
 			goto usage;
 		}
 	}
+	events = trace_path || tl.alerts;
 	if (optind != argc - 1 || parse_pid(argv[optind], &pid))
 		goto usage;
 
@@ -348,6 +538,26 @@ int main(int argc, char **argv)
 		goto out;
 	}
 	skel->rodata->target_tgid = pid;
+	skel->rodata->events_enabled = events;
+	skel->rodata->slow_ns = slow_us * 1000ULL;
+	if (!events) /* the ring buffer is unused: keep it at the minimum size */
+		bpf_map__set_max_entries(skel->maps.events, getpagesize());
+
+	if (trace_path) {
+		tl.trace = fopen(trace_path, "w");
+		if (!tl.trace) {
+			perror(trace_path);
+			goto out;
+		}
+		fputs("[", tl.trace); /* JSON array of trace records */
+		trace_sep(&tl);
+		fprintf(tl.trace,
+			"{\"ph\":\"M\",\"pid\":%d,\"name\":\"process_name\","
+			"\"args\":{\"name\":\"observed PID %d\"}}",
+			pid, pid);
+	}
+	tl.pid = pid;
+	tl.base_ns = now_ns();
 
 	err = observer_bpf__load(skel);
 	if (!err)
@@ -358,12 +568,21 @@ int main(int argc, char **argv)
 		goto out;
 	}
 
+	if (events) {
+		rb = ring_buffer__new(bpf_map__fd(skel->maps.events), on_event,
+				      &tl, NULL);
+		if (!rb) {
+			fprintf(stderr, "Failed to create the ring buffer\n");
+			goto out;
+		}
+	}
+
 	signal(SIGINT, on_signal);
 	signal(SIGTERM, on_signal);
 	fprintf(stderr, "Watching PID %d; Ctrl-C to stop.\n", pid);
 	prev_wall = now_ns();
 	while (!stopping) {
-		sleep(interval);
+		wait_interval(rb, interval);
 		if (stopping)
 			break; /* don't emit a partial interval */
 
@@ -397,7 +616,21 @@ int main(int argc, char **argv)
 	ret = 0;
 
 out:
+	if (rb) {
+		ring_buffer__consume(rb); /* events still waiting in the buffer */
+		ring_buffer__free(rb);
+	}
+	if (skel && skel->bss && skel->bss->event_drops)
+		fprintf(stderr, "Timeline: %llu events lost (ring buffer full)\n",
+			(unsigned long long)skel->bss->event_drops);
 	observer_bpf__destroy(skel);
+	if (tl.trace) {
+		fputs("\n]\n", tl.trace);
+		fclose(tl.trace);
+		fprintf(stderr,
+			"Timeline: %ld records in %s, open it at https://ui.perfetto.dev\n",
+			tl.nevents, trace_path);
+	}
 	free(types_prev);
 	free(types_curr);
 	free(types_percpu);
@@ -405,8 +638,11 @@ out:
 	return ret;
 usage:
 	fprintf(stderr,
-		"Usage: %s [-i SEC] PID\n"
-		"  -i SEC  sampling interval in seconds (default 1)\n",
+		"Usage: %s [-i SEC] [-T FILE] [-s USEC] [-a] PID\n"
+		"  -i SEC   sampling interval in seconds (default 1)\n"
+		"  -T FILE  write a per-thread timeline (Perfetto/Chrome JSON) to FILE\n"
+		"  -s USEC  slow syscall threshold for -T and -a (default 100 us)\n"
+		"  -a       print every slow syscall to stderr (latency alerts)\n",
 		argv[0]);
 	return 1;
 }
